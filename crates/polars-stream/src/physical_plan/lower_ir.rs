@@ -1500,6 +1500,12 @@ fn lower_ir_inner(
                 if !args.how.is_asof() {
                     break 'use_asof_join false;
                 }
+                if asof_options().cross_section {
+                    // Timestamp-major input: the `by` groups are interleaved, so the
+                    // usual `(by, on)` sortedness test does not apply. The cross-section
+                    // node keeps per-key state instead.
+                    break 'use_asof_join true;
+                }
                 let (Some(left_by), Some(right_by)) =
                     (&asof_options().left_by, &asof_options().right_by)
                 else {

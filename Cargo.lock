@@ -2954,6 +2954,7 @@ dependencies = [
  "polars-utils",
  "proptest",
  "rand 0.10.2",
+ "serde_json",
  "tokio",
  "version_check",
 ]

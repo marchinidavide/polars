@@ -7993,6 +7993,7 @@ class DataFrame:
         coalesce: bool = True,
         allow_exact_matches: bool = True,
         check_sortedness: bool = True,
+        cross_section: bool = False,
     ) -> DataFrame:
         """
         Perform an asof join.
@@ -8092,6 +8093,11 @@ class DataFrame:
             will error. Currently, the `in-memory` engine cannot check the sortedness
             if 'by' groups are provided. The `streaming` engine will only check the
             sortedness of the rows it processes.
+        cross_section
+            Set this when both inputs are sorted by `(on, by)` instead of
+            `(by, on)`, i.e. when the file contains one timestamp cross-section
+            after another. Only the streaming engine supports this, and it
+            currently requires a single pipeline (`POLARS_MAX_THREADS=1`).
 
         See Also
         --------
@@ -8336,6 +8342,7 @@ class DataFrame:
                 coalesce=coalesce,
                 allow_exact_matches=allow_exact_matches,
                 check_sortedness=check_sortedness,
+                cross_section=cross_section,
             )
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )

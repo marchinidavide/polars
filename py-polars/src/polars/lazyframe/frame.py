@@ -5691,6 +5691,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         coalesce: bool = True,
         allow_exact_matches: bool = True,
         check_sortedness: bool = True,
+        cross_section: bool = False,
     ) -> LazyFrame:
         """
         Perform an asof join.
@@ -5792,6 +5793,14 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             will error. Currently, the `in-memory` engine cannot check the sortedness
             if 'by' groups are provided. The `streaming` engine will only check the
             sortedness of the rows it processes.
+        cross_section
+            Set this when both inputs are sorted by `(on, by)` instead of
+            `(by, on)`, i.e. when the file contains one timestamp cross-section
+            after another. The streaming engine then consumes the right side
+            once and keeps one value per key instead of keeping the right rows
+            alive. Only the streaming engine supports this, only `strategy` =
+            `"backward"` is supported, and `tolerance` is not supported. It
+            currently requires a single pipeline (`POLARS_MAX_THREADS=1`).
 
         See Also
         --------
@@ -6071,6 +6080,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                 coalesce=coalesce,
                 allow_eq=allow_exact_matches,
                 check_sortedness=check_sortedness,
+                cross_section=cross_section,
             )
         )
 

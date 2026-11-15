@@ -464,6 +464,9 @@ pub struct AsOfOptions {
     /// Allow equal matches
     pub allow_eq: bool,
     pub check_sortedness: bool,
+    /// Inputs are sorted by `(on, by)` (timestamp-major cross-sections)
+    /// instead of `(by, on)`. Only the streaming engine supports this.
+    pub cross_section: bool,
 }
 
 #[cfg(feature = "asof_join")]

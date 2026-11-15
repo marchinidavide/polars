@@ -1124,7 +1124,7 @@ impl PyLazyFrame {
     }
 
     #[cfg(feature = "asof_join")]
-    #[pyo3(signature = (other, left_on, right_on, left_by, right_by, allow_parallel, force_parallel, suffix, strategy, tolerance, tolerance_str, coalesce, allow_eq, check_sortedness))]
+    #[pyo3(signature = (other, left_on, right_on, left_by, right_by, allow_parallel, force_parallel, suffix, strategy, tolerance, tolerance_str, coalesce, allow_eq, check_sortedness, cross_section))]
     fn join_asof(
         &self,
         other: Self,
@@ -1141,6 +1141,7 @@ impl PyLazyFrame {
         coalesce: bool,
         allow_eq: bool,
         check_sortedness: bool,
+        cross_section: bool,
     ) -> PyResult<Self> {
         let coalesce = if coalesce {
             JoinCoalesce::CoalesceColumns
@@ -1171,6 +1172,7 @@ impl PyLazyFrame {
                 tolerance_str: tolerance_str.map(|s| s.into()),
                 allow_eq,
                 check_sortedness,
+                cross_section,
             })))
             .suffix(suffix)
             .finish()

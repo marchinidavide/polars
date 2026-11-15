@@ -334,36 +334,42 @@ pub trait DataFrameJoinOps: IntoDf {
                     args.nulls_equal,
                 ),
                 #[cfg(feature = "asof_join")]
-                JoinType::AsOf(options) => match (options.left_by, options.right_by) {
-                    (Some(left_by), Some(right_by)) => left_df._join_asof_by(
-                        other,
-                        s_left,
-                        s_right,
-                        left_by,
-                        right_by,
-                        options.strategy,
-                        options.tolerance.map(|v| v.into_value()),
-                        args.suffix.clone(),
-                        args.slice,
-                        should_coalesce,
-                        options.allow_eq,
-                        options.check_sortedness,
-                    ),
-                    (None, None) => left_df._join_asof(
-                        other,
-                        s_left,
-                        s_right,
-                        options.strategy,
-                        options.tolerance.map(|v| v.into_value()),
-                        args.suffix,
-                        args.slice,
-                        should_coalesce,
-                        options.allow_eq,
-                        options.check_sortedness,
-                    ),
-                    _ => {
-                        panic!("expected by arguments on both sides")
-                    },
+                JoinType::AsOf(options) => {
+                    polars_ensure!(
+                        !options.cross_section,
+                        InvalidOperation: "cross-section asof join requires the streaming engine"
+                    );
+                    match (options.left_by, options.right_by) {
+                        (Some(left_by), Some(right_by)) => left_df._join_asof_by(
+                            other,
+                            s_left,
+                            s_right,
+                            left_by,
+                            right_by,
+                            options.strategy,
+                            options.tolerance.map(|v| v.into_value()),
+                            args.suffix.clone(),
+                            args.slice,
+                            should_coalesce,
+                            options.allow_eq,
+                            options.check_sortedness,
+                        ),
+                        (None, None) => left_df._join_asof(
+                            other,
+                            s_left,
+                            s_right,
+                            options.strategy,
+                            options.tolerance.map(|v| v.into_value()),
+                            args.suffix,
+                            args.slice,
+                            should_coalesce,
+                            options.allow_eq,
+                            options.check_sortedness,
+                        ),
+                        _ => {
+                            panic!("expected by arguments on both sides")
+                        },
+                    }
                 },
                 #[cfg(feature = "iejoin")]
                 JoinType::IEJoin | JoinType::Range => {

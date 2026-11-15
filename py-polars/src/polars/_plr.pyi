@@ -1104,6 +1104,7 @@ class PyLazyFrame:
         coalesce: bool,
         allow_eq: bool,
         check_sortedness: bool,
+        cross_section: bool,
     ) -> PyLazyFrame: ...
     def join(
         self,
