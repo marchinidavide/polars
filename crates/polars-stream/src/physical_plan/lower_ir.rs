@@ -461,17 +461,25 @@ fn lower_ir_inner(
                 function,
                 maintain_order,
                 chunk_size,
+                split_by,
+                prefetch,
             }) => {
-                disable_morsel_split.get_or_insert(true);
+                if split_by.is_none() {
+                    disable_morsel_split.get_or_insert(true);
+                }
                 let function = function.clone();
                 let maintain_order = *maintain_order;
                 let chunk_size = *chunk_size;
+                let split_by = split_by.clone();
+                let prefetch = *prefetch;
                 let phys_input = lower_ir!(*input)?;
                 PhysNodeKind::CallbackSink {
                     input: phys_input,
                     function,
                     maintain_order,
                     chunk_size,
+                    split_by,
+                    prefetch,
                 }
             },
 
@@ -1491,6 +1499,12 @@ fn lower_ir_inner(
             let use_streaming_asof_join = 'use_asof_join: {
                 if !args.how.is_asof() {
                     break 'use_asof_join false;
+                }
+                if asof_options().cross_section {
+                    // Timestamp-major input: the `by` groups are interleaved, so the
+                    // usual `(by, on)` sortedness test does not apply. The cross-section
+                    // node keeps per-key state instead.
+                    break 'use_asof_join true;
                 }
                 let (Some(left_by), Some(right_by)) =
                     (&asof_options().left_by, &asof_options().right_by)

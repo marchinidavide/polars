@@ -5431,6 +5431,7 @@ impl SQLContext {
                 right_by: has_by.then(|| by_names.clone()),
                 allow_eq,
                 check_sortedness: false,
+                cross_section: false,
             })))
             .suffix(format!(":{}", tbl_right.name))
             .coalesce(JoinCoalesce::KeepColumns)

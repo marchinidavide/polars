@@ -42,6 +42,7 @@ proptest = { workspace = true }
 rand = { workspace = true }
 # used to test async readers
 tokio = { workspace = true, features = ["macros", "rt", "fs", "io-util"] }
+serde_json = { workspace = true }
 
 [build-dependencies]
 version_check = { workspace = true }

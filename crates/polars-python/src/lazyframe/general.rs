@@ -767,6 +767,7 @@ impl PyLazyFrame {
     }
 
     #[cfg(feature = "async")]
+    #[pyo3(signature = (engine, maintain_order, chunk_size, lazy, split_by = None, prefetch = None))]
     fn collect_batches(
         &self,
         py: Python<'_>,
@@ -774,13 +775,22 @@ impl PyLazyFrame {
         maintain_order: bool,
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
+        split_by: Option<Vec<Wrap<PlSmallStr>>>,
+        prefetch: Option<NonZeroUsize>,
     ) -> PyResult<PyCollectBatches> {
         py.enter_polars(|| {
             let ldf = self.ldf.read().clone();
 
             let collect_batches = ldf
                 .clone()
-                .collect_batches(engine.0, maintain_order, chunk_size, lazy)
+                .collect_batches(
+                    engine.0,
+                    maintain_order,
+                    chunk_size,
+                    lazy,
+                    split_by.map(|columns| columns.into_iter().map(|s| s.0).collect()),
+                    prefetch,
+                )
                 .map_err(PyPolarsErr::from)?;
 
             PyResult::Ok(PyCollectBatches {
@@ -980,13 +990,15 @@ impl PyLazyFrame {
         .map_err(Into::into)
     }
 
-    #[pyo3(signature = (function, maintain_order, chunk_size))]
+    #[pyo3(signature = (function, maintain_order, chunk_size, split_by = None, prefetch = None))]
     pub fn sink_batches(
         &self,
         py: Python<'_>,
         function: Py<PyAny>,
         maintain_order: bool,
         chunk_size: Option<NonZeroUsize>,
+        split_by: Option<Vec<Wrap<PlSmallStr>>>,
+        prefetch: Option<NonZeroUsize>,
     ) -> PyResult<PyLazyFrame> {
         let ldf = self.ldf.read().clone();
         py.enter_polars(|| {
@@ -994,6 +1006,8 @@ impl PyLazyFrame {
                 PlanCallback::new_python(PythonObject(function)),
                 maintain_order,
                 chunk_size,
+                split_by.map(|columns| columns.into_iter().map(|s| s.0).collect()),
+                prefetch,
             )
         })
         .map(Into::into)
@@ -1110,7 +1124,7 @@ impl PyLazyFrame {
     }
 
     #[cfg(feature = "asof_join")]
-    #[pyo3(signature = (other, left_on, right_on, left_by, right_by, allow_parallel, force_parallel, suffix, strategy, tolerance, tolerance_str, coalesce, allow_eq, check_sortedness))]
+    #[pyo3(signature = (other, left_on, right_on, left_by, right_by, allow_parallel, force_parallel, suffix, strategy, tolerance, tolerance_str, coalesce, allow_eq, check_sortedness, cross_section))]
     fn join_asof(
         &self,
         other: Self,
@@ -1127,6 +1141,7 @@ impl PyLazyFrame {
         coalesce: bool,
         allow_eq: bool,
         check_sortedness: bool,
+        cross_section: bool,
     ) -> PyResult<Self> {
         let coalesce = if coalesce {
             JoinCoalesce::CoalesceColumns
@@ -1157,6 +1172,7 @@ impl PyLazyFrame {
                 tolerance_str: tolerance_str.map(|s| s.into()),
                 allow_eq,
                 check_sortedness,
+                cross_section,
             })))
             .suffix(suffix)
             .finish()

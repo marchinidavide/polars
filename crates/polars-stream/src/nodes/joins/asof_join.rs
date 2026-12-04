@@ -81,10 +81,84 @@ enum AsOfJoinState {
     Done,
 }
 
+/// A left batch that is partially processed because the right side had not
+/// produced enough rows yet.
+#[derive(Debug)]
+struct CrossSectionLeftPending {
+    df: DataFrame,
+    row: usize,
+}
+
+/// State for the timestamp-major (`(on, by)` sorted) asof merge.
+///
+/// Holds the latest right payload per key. Unlike the regular asof join this
+/// does not keep the right rows alive: the right side is consumed once, in
+/// timestamp order, and only the current value per key remains.
+#[derive(Debug)]
+struct CrossSectionState {
+    left_pending: Option<CrossSectionLeftPending>,
+    states: Vec<Vec<Scalar>>,
+    key_to_state: PlHashMap<Scalar, usize>,
+    right_pending: Option<DataFrame>,
+    right_cursor: usize,
+    right_done: bool,
+    left_done_seen: bool,
+    left_drained: bool,
+    last_left_on: Option<AnyValue<'static>>,
+    payload_cols: Vec<PlSmallStr>,
+    payload_dtypes: Vec<DataType>,
+    left_by: Option<PlSmallStr>,
+    right_by: Option<PlSmallStr>,
+    left_on: PlSmallStr,
+    right_on: PlSmallStr,
+    allow_eq: bool,
+    output_seq: MorselSeq,
+}
+
+impl CrossSectionState {
+    fn new(right_schema: &Schema, params: &AsOfJoinParams) -> Self {
+        let right_by = params.right_by();
+        let drop_right_on = params.args.should_coalesce() && params.left.on == params.right.on;
+        let mut payload_cols = Vec::new();
+        let mut payload_dtypes = Vec::new();
+        for (name, dtype) in right_schema.iter() {
+            if right_by.contains(name)
+                || params.right.tmp_key_col.as_ref() == Some(name)
+                || (drop_right_on && name == &params.right.on)
+            {
+                continue;
+            }
+            payload_cols.push(name.clone());
+            payload_dtypes.push(dtype.clone());
+        }
+
+        Self {
+            left_pending: None,
+            states: Vec::new(),
+            key_to_state: PlHashMap::default(),
+            right_pending: None,
+            right_cursor: 0,
+            right_done: false,
+            left_done_seen: false,
+            left_drained: false,
+            last_left_on: None,
+            payload_cols,
+            payload_dtypes,
+            left_by: params.left_by().first().cloned(),
+            right_by: right_by.first().cloned(),
+            left_on: params.left.key_col().clone(),
+            right_on: params.right.key_col().clone(),
+            allow_eq: params.as_of_options().allow_eq,
+            output_seq: MorselSeq::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AsOfJoinNode {
     params: AsOfJoinParams,
     state: AsOfJoinState,
+    cross_section: Option<CrossSectionState>,
     /// We may need to stash a morsel on the left side whenever we do not
     /// have enough data on the right side, but the right side is empty.
     /// In these cases, we stash that morsel here.
@@ -121,10 +195,13 @@ impl AsOfJoinNode {
                 && options.right_by.is_none()
                 && by_descending.is_none()
                 && by_nulls_last.is_none();
-            by_all_none
-                || (options.right_by.as_ref().unwrap().len() == by_len()
-                    && by_descending.as_ref().unwrap().len() == by_len()
-                    && by_nulls_last.as_ref().unwrap().len() == by_len())
+            let by_params_ok = if options.cross_section {
+                by_descending.is_none() && by_nulls_last.is_none()
+            } else {
+                by_descending.as_ref().unwrap().len() == by_len()
+                    && by_nulls_last.as_ref().unwrap().len() == by_len()
+            };
+            by_all_none || (options.right_by.as_ref().unwrap().len() == by_len() && by_params_ok)
         });
 
         let left_key_col = tmp_left_key_col.as_ref().unwrap_or(&left_on);
@@ -148,9 +225,14 @@ impl AsOfJoinNode {
             by_nulls_last: by_nulls_last.unwrap_or_default(),
             args,
         };
+        let cross_section = params
+            .as_of_options()
+            .cross_section
+            .then(|| CrossSectionState::new(&right_input_schema, &params));
         AsOfJoinNode {
             params,
             state: AsOfJoinState::default(),
+            cross_section,
             left_buffer: Default::default(),
             right_buffer: SpillFrameSearchBuffer::empty_with_schema(
                 right_input_schema,
@@ -175,6 +257,66 @@ impl ComputeNode for AsOfJoinNode {
         _state: &StreamingExecutionState,
     ) -> PolarsResult<()> {
         assert!(recv.len() == 2 && send.len() == 1);
+
+        if self.params.as_of_options().cross_section {
+            polars_ensure!(
+                _state.num_pipelines == 1,
+                InvalidOperation: "cross-section asof join currently requires a single pipeline (set POLARS_MAX_THREADS=1)"
+            );
+            let Some(state) = self.cross_section.as_mut() else {
+                recv.fill(PortState::Done);
+                send[0] = PortState::Done;
+                return Ok(());
+            };
+            if recv[0] == PortState::Done {
+                state.left_done_seen = true;
+            }
+            let has_pending_left = state.left_pending.is_some();
+            let left_done_seen = state.left_done_seen;
+            let left_drained = state.left_drained;
+            if send[0] == PortState::Done || (left_done_seen && left_drained && !has_pending_left) {
+                self.state = AsOfJoinState::Done;
+                recv.fill(PortState::Done);
+                send[0] = PortState::Done;
+                self.cross_section = None;
+                return Ok(());
+            }
+
+            let recv0_blocked = recv[0] == PortState::Blocked;
+            let recv1_blocked = recv[1] == PortState::Blocked;
+            let send_blocked = send[0] == PortState::Blocked;
+            recv[0] = if left_done_seen && left_drained {
+                PortState::Done
+            } else {
+                PortState::Ready
+            };
+            recv[1] = if recv[1] == PortState::Done {
+                PortState::Done
+            } else {
+                PortState::Ready
+            };
+            send[0] = PortState::Ready;
+            if send_blocked {
+                if recv[0] != PortState::Done {
+                    recv[0] = PortState::Blocked;
+                }
+                if recv[1] != PortState::Done {
+                    recv[1] = PortState::Blocked;
+                }
+                send[0] = PortState::Blocked;
+            } else if recv0_blocked && !has_pending_left {
+                if recv[1] != PortState::Done {
+                    recv[1] = PortState::Blocked;
+                }
+                send[0] = PortState::Blocked;
+            } else if recv1_blocked {
+                if !left_done_seen || left_drained {
+                    recv[0] = PortState::Blocked;
+                }
+                send[0] = PortState::Blocked;
+            }
+            return Ok(());
+        }
 
         if send[0] == PortState::Done {
             self.state = AsOfJoinState::Done;
@@ -241,6 +383,18 @@ impl ComputeNode for AsOfJoinNode {
     ) {
         assert!(recv_ports.len() == 2 && send_ports.len() == 1);
 
+        if self.params.as_of_options().cross_section {
+            let recv_left = recv_ports[0].take().map(RecvPort::serial);
+            let recv_right = recv_ports[1].take().map(RecvPort::serial);
+            let send = send_ports[0].take().unwrap().serial();
+            let params = &self.params;
+            let state = self.cross_section.as_mut().unwrap();
+            join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                cross_section_join_task(recv_left, recv_right, send, state, params).await
+            }));
+            return;
+        }
+
         match &self.state {
             AsOfJoinState::Running | AsOfJoinState::FlushInputBuffer => {
                 let params = &self.params;
@@ -281,6 +435,282 @@ impl ComputeNode for AsOfJoinNode {
             AsOfJoinState::Done => {
                 unreachable!();
             },
+        }
+    }
+}
+
+/// First right row index in `[start, len)` whose `on` value is after `ts`.
+fn first_right_after(series: &Series, start: usize, ts: &AnyValue<'_>, allow_eq: bool) -> usize {
+    let mut lo = start;
+    let mut hi = series.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let value = unsafe { series.get_unchecked(mid) };
+        let ord = value.partial_cmp(ts).unwrap_or(Ordering::Equal);
+        let consume = if allow_eq {
+            ord != Ordering::Greater
+        } else {
+            ord == Ordering::Less
+        };
+        if consume {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn update_cross_section_state(
+    df: &DataFrame,
+    range: std::ops::Range<usize>,
+    state: &mut CrossSectionState,
+) -> PolarsResult<()> {
+    let Some(right_by) = state.right_by.as_ref() else {
+        return Ok(());
+    };
+    let by = df.column(right_by)?.as_materialized_series();
+    let payload = state
+        .payload_cols
+        .iter()
+        .map(|name| df.column(name).map(Column::as_materialized_series))
+        .collect::<PolarsResult<Vec<_>>>()?;
+
+    for row in range {
+        let key_value = unsafe { by.get_unchecked(row) };
+        if key_value.is_null() {
+            continue;
+        }
+        let key = Scalar::new(by.dtype().clone(), key_value.into_static());
+        let idx = match state.key_to_state.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = state.states.len();
+                let nulls = state
+                    .payload_dtypes
+                    .iter()
+                    .map(|dtype| Scalar::null(dtype.clone()))
+                    .collect();
+                state.states.push(nulls);
+                state.key_to_state.insert(key, idx);
+                idx
+            },
+        };
+        for (j, payload_series) in payload.iter().enumerate() {
+            let value = unsafe { payload_series.get_unchecked(row) };
+            state.states[idx][j] = Scalar::new(payload_series.dtype().clone(), value.into_static());
+        }
+    }
+    Ok(())
+}
+
+/// Advance the right side to `ts`, retaining only the latest payload per key.
+///
+/// Returns `false` when the right port has no data at the moment; the caller
+/// stashes the left batch and resumes on the next scheduling round.
+async fn advance_cross_section_right(
+    ts: &AnyValue<'_>,
+    recv_right: &mut Option<PortReceiver>,
+    state: &mut CrossSectionState,
+) -> PolarsResult<bool> {
+    loop {
+        if let Some(pending) = state.right_pending.take() {
+            let split = {
+                let on = pending.column(&state.right_on)?.as_materialized_series();
+                first_right_after(on, state.right_cursor, ts, state.allow_eq)
+            };
+            if split > state.right_cursor {
+                update_cross_section_state(&pending, state.right_cursor..split, state)?;
+                state.right_cursor = split;
+            }
+            if split < pending.height() {
+                state.right_pending = Some(pending);
+                return Ok(true);
+            }
+            state.right_cursor = 0;
+        } else if state.right_done || recv_right.is_none() {
+            state.right_done = true;
+            return Ok(true);
+        } else {
+            match recv_right.as_mut().unwrap().recv().await {
+                Ok(morsel) => {
+                    let (sf, _, _, _) = morsel.into_inner();
+                    state.right_pending = Some(sf.into_df().await);
+                    state.right_cursor = 0;
+                },
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+}
+
+async fn process_cross_section_left(
+    left_df: Option<DataFrame>,
+    recv_right: &mut Option<PortReceiver>,
+    state: &mut CrossSectionState,
+    params: &AsOfJoinParams,
+) -> PolarsResult<Option<DataFrame>> {
+    if state.left_pending.is_none() {
+        state.left_pending = Some(CrossSectionLeftPending {
+            df: left_df.unwrap(),
+            row: 0,
+        });
+    }
+
+    let (start, end, on_value, left_by, left_slice) = {
+        let pending = state.left_pending.as_ref().unwrap();
+        let height = pending.df.height();
+        if pending.row >= height {
+            state.left_pending = None;
+            return Ok(None);
+        }
+        let left_on = pending.df.column(&state.left_on)?.as_materialized_series();
+        let start = pending.row;
+        let on_value = unsafe { left_on.get_unchecked(start) }.into_static();
+        let mut end = start + 1;
+        while end < height {
+            let value = unsafe { left_on.get_unchecked(end) };
+            if value != on_value {
+                break;
+            }
+            end += 1;
+        }
+        let left_by = pending
+            .df
+            .column(state.left_by.as_ref().expect("checked by join_asof"))?
+            .as_materialized_series()
+            .clone();
+        let left_slice = pending.df.slice(start as i64, end - start);
+        (start, end, on_value, left_by, left_slice)
+    };
+
+    let null_on = on_value.is_null();
+    if !null_on {
+        match state.last_left_on.as_ref() {
+            Some(prev) => match on_value.partial_cmp(prev) {
+                Some(Ordering::Less) => return Err(not_sorted_err()),
+                Some(Ordering::Equal) => {},
+                _ => {
+                    if !advance_cross_section_right(&on_value, recv_right, state).await? {
+                        return Ok(None);
+                    }
+                    state.last_left_on = Some(on_value);
+                },
+            },
+            None => {
+                if !advance_cross_section_right(&on_value, recv_right, state).await? {
+                    return Ok(None);
+                }
+                state.last_left_on = Some(on_value);
+            },
+        }
+    }
+
+    let mut columns = Vec::with_capacity(state.payload_cols.len());
+    for (j, name) in state.payload_cols.iter().enumerate() {
+        let mut values: Vec<AnyValue<'_>> = Vec::with_capacity(left_slice.height());
+        for row in 0..left_slice.height() {
+            let key_value = unsafe { left_by.get_unchecked(start + row) };
+            let state_idx = if null_on || key_value.is_null() {
+                None
+            } else {
+                state
+                    .key_to_state
+                    .get(&Scalar::new(
+                        left_by.dtype().clone(),
+                        key_value.into_static(),
+                    ))
+                    .copied()
+            };
+            values.push(match state_idx {
+                Some(idx) => state.states[idx][j].as_any_value(),
+                None => AnyValue::Null,
+            });
+        }
+        columns.push(
+            Series::from_any_values_and_dtype(
+                name.clone(),
+                &values,
+                &state.payload_dtypes[j],
+                true,
+            )?
+            .into_column(),
+        );
+    }
+    let right_df = DataFrame::new(left_slice.height(), columns)?;
+
+    {
+        let pending = state.left_pending.as_mut().unwrap();
+        pending.row = end;
+        if end == pending.df.height() {
+            state.left_pending = None;
+        }
+    }
+
+    _finish_join(left_slice, right_df, params.args.suffix.clone()).map(Some)
+}
+
+async fn cross_section_join_task(
+    mut recv_left: Option<PortReceiver>,
+    mut recv_right: Option<PortReceiver>,
+    mut send: PortSender,
+    state: &mut CrossSectionState,
+    params: &AsOfJoinParams,
+) -> PolarsResult<()> {
+    let options = params.as_of_options();
+    polars_ensure!(
+        state.left_by.is_some() && state.right_by.is_some(),
+        InvalidOperation: "cross-section asof join requires exactly one `by` column"
+    );
+    polars_ensure!(
+        options.strategy == Backward,
+        InvalidOperation: "cross-section asof join only supports the backward strategy"
+    );
+    polars_ensure!(
+        options.tolerance.is_none(),
+        InvalidOperation: "cross-section asof join does not support a tolerance"
+    );
+
+    loop {
+        let left_df = if state.left_pending.is_some() {
+            None
+        } else if let Some(recv) = recv_left.as_mut() {
+            match recv.recv().await {
+                Ok(morsel) => {
+                    let (sf, _, _, _) = morsel.into_inner();
+                    let df = sf.into_df().await;
+                    if df.height() == 0 {
+                        continue;
+                    }
+                    Some(df)
+                },
+                Err(_) => {
+                    if state.left_done_seen {
+                        state.left_drained = true;
+                    }
+                    return Ok(());
+                },
+            }
+        } else {
+            if state.left_done_seen {
+                state.left_drained = true;
+            }
+            return Ok(());
+        };
+
+        let Some(out) = process_cross_section_left(left_df, &mut recv_right, state, params).await?
+        else {
+            if state.left_pending.is_some() {
+                return Ok(());
+            }
+            continue;
+        };
+
+        let seq = state.output_seq;
+        state.output_seq = seq.successor();
+        let morsel = Morsel::new_unregistered(out, seq, SourceToken::new());
+        if send.send(morsel).await.is_err() {
+            return Ok(());
         }
     }
 }
